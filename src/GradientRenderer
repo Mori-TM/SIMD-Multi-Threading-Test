@@ -1,0 +1,244 @@
+uint32_t currentBuffer = 0;
+srBuffer displayBuffers[2];
+
+uint32_t threadCount = 1;
+SDL_Thread** threads = NULL;
+typedef struct
+{
+	uint32_t start;
+	uint32_t end;
+
+	SDL_Semaphore* workSemaphore;
+    SDL_Semaphore* doneSemaphore;
+
+	srBuffer* displayBuffer;
+} GradientData;
+
+GradientData* gradientData = NULL;
+
+bool appRun = true;
+
+int colorGradient(void* data)
+{
+	GradientData* d = (GradientData*)data;
+
+	while (appRun)
+	{
+		SDL_WaitSemaphore(d->workSemaphore);
+
+		d->start = SDL_min(d->start, wnd.height);
+		d->end = SDL_min(d->end, wnd.height);
+
+	//	for (uint32_t i = 0; i < 500; i++)
+		{
+			/*
+			for (uint32_t y = d->start; y < d->end; y++)
+			{
+				uint8_t r = (127.0f * sinf((float)y * 0.001 + SDL_GetTicks() * 0.001f) + 127.0f);
+				uint8_t g = (127.0f * cosf((float)y * 0.001 + SDL_GetTicks() * 0.002f) + 127.0f);
+				uint8_t b = (127.0f * sinf((float)y * 0.001 + SDL_GetTicks() * 0.003f) + 127.0f);
+
+				uint32_t pack = ((uint32_t)r << 24) | ((uint32_t)g << 16) | ((uint32_t)b << 8) | (uint32_t)255;
+				
+				
+
+				for (uint32_t x = 0; x < wnd.width; x++)
+				{
+					uint32_t* p = ((uint32_t*)d->displayBuffer->data) + x + y * wnd.width;
+					*p = pack;
+				}
+			}
+				*/
+
+				float t = SDL_GetTicks() * 0.001f;
+				float y_factor = d->start * 0.001f;
+
+				for (uint32_t y = d->start; y < d->end; y++, y_factor += 0.001f)
+				{
+					uint8_t r = (uint8_t)(127.0f * sinf(y_factor + t) + 127.0f);
+					uint8_t g = (uint8_t)(127.0f * cosf(y_factor + t * 2.0f) + 127.0f);
+					uint8_t b = (uint8_t)(127.0f * sinf(y_factor + t * 3.0f) + 127.0f);
+
+					uint32_t pack = ((uint32_t)255 << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+
+					uint32_t* row = ((uint32_t*)d->displayBuffer->data) + y * wnd.width;
+					// Fill row in 8-pixel blocks using AVX2
+					__m256i pixels = _mm256_set1_epi32(pack);
+					uint32_t x = 0;
+					for (; x + 7 < wnd.width; x += 8)
+					{
+						_mm256_storeu_si256((__m256i*)(row + x), pixels);
+					}
+
+					// Fill remaining pixels
+					for (; x < wnd.width; x++)
+					{
+						row[x] = pack;
+					}
+				}
+		}
+		
+
+		SDL_SignalSemaphore(d->doneSemaphore);
+	}
+	
+
+	return 0;
+}
+
+void RendererCreateThreads()
+{
+	threadCount = SDL_GetNumLogicalCPUCores();
+
+	threads = (SDL_Thread**)malloc(threadCount * sizeof(SDL_Thread*));
+	assert(threads != NULL);
+	gradientData = (GradientData*)malloc(threadCount * sizeof(GradientData));
+	assert(gradientData != NULL);
+
+//	doneSemaphore = SDL_CreateSemaphore(0);
+//	quitSemaphore = SDL_CreateSemaphore(0);
+
+	for (uint32_t i = 0; i < threadCount; i++)
+	{
+		gradientData[i].start = wnd.height / threadCount * i;
+		gradientData[i].end = wnd.height / threadCount * (i + 1);
+		gradientData[i].doneSemaphore = SDL_CreateSemaphore(0);
+		gradientData[i].workSemaphore = SDL_CreateSemaphore(0);
+		gradientData[i].displayBuffer = &displayBuffers[0];
+		threads[i] = SDL_CreateThread(colorGradient, "thread", &gradientData[i]);
+		SDL_SignalSemaphore(gradientData[i].workSemaphore);
+	}
+
+//	for (uint32_t i = 0; i < threadCount; i++)
+		
+}
+
+void RendererCreate()
+{
+	srCreateBuffer(wnd.width, wnd.height, SR_FORMAT_R8G8B8A8, &displayBuffers[0]);
+	srCreateBuffer(wnd.width, wnd.height, SR_FORMAT_R8G8B8A8, &displayBuffers[1]);
+	
+	RendererCreateThreads();
+}
+
+void RendererDestroy()
+{
+	for (uint32_t i = 0; i < threadCount; i++)
+		SDL_WaitThread(threads[i], NULL);
+
+	free(gradientData);
+	free(threads);
+
+	srFreeBuffer(&displayBuffers[0]);
+	srFreeBuffer(&displayBuffers[1]);
+}
+
+void RendererResize()
+{
+	
+	SDL_GetWindowSize(wnd.handle, (int*)&wnd.width, (int*)&wnd.height);
+	if (wnd.texture) SDL_DestroyTexture(wnd.texture);
+	wnd.texture = SDL_CreateTexture(wnd.renderer, SDL_PIXELFORMAT_ARGB8888,	SDL_TEXTUREACCESS_STREAMING, wnd.width, wnd.height);
+		
+	for (uint32_t i = 0; i < threadCount; i++)
+		SDL_WaitSemaphore(gradientData[i].doneSemaphore);
+
+	srResizeBuffer(wnd.width, wnd.height, &displayBuffers[0]);
+	srResizeBuffer(wnd.width, wnd.height, &displayBuffers[1]);
+}
+
+void RendererPresent()
+{
+	
+	SDL_UpdateTexture(wnd.texture, NULL, displayBuffers[currentBuffer].data, displayBuffers[currentBuffer].width * displayBuffers[currentBuffer].format);
+
+//	SDL_RenderClear(wnd.renderer);
+	SDL_RenderTexture(wnd.renderer, wnd.texture, NULL, NULL);
+	SDL_RenderPresent(wnd.renderer);
+	
+/*
+	void* Pixels;
+	int Pitch;
+
+	SDL_LockTexture(wnd.texture, NULL, &Pixels, &Pitch);
+	memcpy(Pixels, displayBuffers[currentBuffer].data, Pitch * displayBuffers[currentBuffer].height);
+	SDL_UnlockTexture(wnd.texture);
+
+//	SDL_RenderClear(wnd.renderer);
+	SDL_RenderTexture(wnd.renderer, wnd.texture, NULL, NULL);
+	SDL_RenderPresent(wnd.renderer);
+	*/
+}
+
+void RendererDraw()
+{
+	
+	
+	for (uint32_t i = 0; i < threadCount; i++)
+		SDL_WaitSemaphore(gradientData[i].doneSemaphore);
+
+	
+
+	for (uint32_t i = 0; i < threadCount; i++)
+	{
+		gradientData[i].displayBuffer = &displayBuffers[currentBuffer == 1 ? 0 : 1];
+		SDL_SignalSemaphore(gradientData[i].workSemaphore);
+	}
+
+	RendererPresent();
+
+	currentBuffer++;
+	if (currentBuffer > 1)
+		currentBuffer = 0;
+}
+
+//Fps
+int Frame = 0;
+int Final_Time;
+int Init_Time = 0;
+int Final_Fps = 0;
+char CharFPS[64];
+
+void CalcFps(const char* Title)
+{
+	Frame++;
+	Final_Time = time(NULL);
+	if (Final_Time - Init_Time > 0)
+	{
+		Final_Fps = Frame / (Final_Time - Init_Time);
+		Frame = 0;
+		Init_Time = Final_Time;
+
+		sprintf(CharFPS, "%s fps: %d ms: %f", Title, Final_Fps, 1000.0 / Final_Fps);
+		SDL_SetWindowTitle(wnd.handle, CharFPS);
+	}
+}
+
+void RendererRun()
+{
+	
+	while (appRun)
+	{
+		SDL_Event event;
+		while (SDL_PollEvent(&event))
+		{
+			switch (event.type)
+			{
+			case SDL_EVENT_WINDOW_RESIZED:
+				RendererResize();
+				break;
+
+			case SDL_EVENT_QUIT:
+			case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+				appRun = false;
+				break;			
+
+			default:
+				break;
+			}
+		}
+
+		RendererDraw();
+		CalcFps("Raster ");
+	}
+}
